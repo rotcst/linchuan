@@ -41,6 +41,7 @@ internal static class Program
             Assert(new UploadProgress { UploadedBytes = -1, TotalBytes = 10 }.Percent == 0, "上传进度下限");
             Assert(new UploadProgress { UploadedBytes = long.MaxValue, TotalBytes = long.MaxValue }.Percent == 100, "大整数进度");
             ClipboardFileDropTests();
+            await ActivationPipeTestsAsync();
             await RealServiceReconnectAsync(root);
             Console.WriteLine("native core security tests passed");
             return 0;
@@ -56,6 +57,71 @@ internal static class Program
         Assert(paths is not null && paths.SequenceEqual(new[] { "C:\\QA\\archive.zip", "C:\\QA\\photo.png" }, StringComparer.OrdinalIgnoreCase), "clipboard FileDrop supports multiple distinct files");
         var text = new System.Windows.DataObject(System.Windows.DataFormats.UnicodeText, "not a file");
         Assert(Linchuan.Desktop.ClipboardFileDrop.TryGetPaths(text) is null, "clipboard text does not become upload");
+    }
+
+    private static async Task ActivationPipeTestsAsync()
+    {
+        static string Name() => "linchuan-test-" + Guid.NewGuid().ToString("N");
+
+        var slowReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var slowName = Name();
+        await using (var pipe = new ActivationPipe(slowName, slowReady.SetResult))
+        {
+            Assert(await ActivationPipe.TryNotifyAsync(slowName, TimeSpan.FromSeconds(2)), "activation works before app initialization");
+            await slowReady.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        }
+
+        var splitReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var splitName = Name();
+        await using (var pipe = new ActivationPipe(splitName, splitReady.SetResult))
+        {
+            using var client = new System.IO.Pipes.NamedPipeClientStream(".", splitName, System.IO.Pipes.PipeDirection.Out, System.IO.Pipes.PipeOptions.Asynchronous | System.IO.Pipes.PipeOptions.CurrentUserOnly);
+            using (var connect = new CancellationTokenSource(TimeSpan.FromSeconds(2))) await client.ConnectAsync(connect.Token);
+            foreach (var value in Encoding.ASCII.GetBytes("activate\n")) { await client.WriteAsync(new[] { value }); await client.FlushAsync(); await Task.Delay(10); }
+            await splitReady.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        }
+
+        var validAfterBad = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var badName = Name();
+        await using (var pipe = new ActivationPipe(badName, validAfterBad.SetResult))
+        {
+            using (var malformed = new System.IO.Pipes.NamedPipeClientStream(".", badName, System.IO.Pipes.PipeDirection.Out, System.IO.Pipes.PipeOptions.Asynchronous | System.IO.Pipes.PipeOptions.CurrentUserOnly))
+            {
+                using var connect = new CancellationTokenSource(TimeSpan.FromSeconds(2)); await malformed.ConnectAsync(connect.Token);
+                await malformed.WriteAsync(Encoding.ASCII.GetBytes("bad"));
+            }
+            await Task.Delay(100);
+            Assert(await ActivationPipe.TryNotifyAsync(badName, TimeSpan.FromSeconds(2)), "malformed frame does not stop listener");
+            await validAfterBad.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        }
+
+        Assert(!await ActivationPipe.TryNotifyAsync(Name(), TimeSpan.FromMilliseconds(100)), "missing listener times out as false");
+        var restartReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var restartName = Name();
+        var first = new ActivationPipe(restartName, () => { });
+        await first.DisposeAsync();
+        await first.DisposeAsync();
+        await using (var second = new ActivationPipe(restartName, restartReady.SetResult))
+        {
+            using var cancel = new CancellationTokenSource(); cancel.Cancel();
+            await AssertThrowsAsync<OperationCanceledException>(() => ActivationPipe.TryNotifyAsync(restartName, TimeSpan.FromSeconds(2), cancel.Token), "external activation cancellation propagates");
+            Assert(await ActivationPipe.TryNotifyAsync(restartName, TimeSpan.FromSeconds(2)), "pipe restarts after dispose");
+            await restartReady.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        }
+
+        var faultName = Name();
+        var faulted = new ActivationPipe(faultName, () => throw new InvalidOperationException("activation callback fixture"));
+        Assert(await ActivationPipe.TryNotifyAsync(faultName, TimeSpan.FromSeconds(2)), "faulting activation callback accepts frame");
+        await AssertThrowsAsync<InvalidOperationException>(() => faulted.Completion, "activation callback fault remains diagnosable");
+        await AssertThrowsAsync<InvalidOperationException>(() => faulted.DisposeAsync().AsTask(), "faulted listener still disposes its resources");
+        await using (var recovered = new ActivationPipe(faultName, () => { })) { }
+
+        var concurrentName = Name();
+        var concurrent = new ActivationPipe(concurrentName, () => { });
+        var disposeOne = concurrent.DisposeAsync().AsTask(); var disposeTwo = concurrent.DisposeAsync().AsTask();
+        Assert(ReferenceEquals(disposeOne, disposeTwo), "concurrent DisposeAsync shares cleanup task");
+        await Task.WhenAll(disposeOne, disposeTwo);
+        await using (var restarted = new ActivationPipe(concurrentName, () => { })) { }
     }
 
     private static async Task UpdateCheckerValidationAsync()
@@ -562,6 +628,13 @@ internal static class Program
     private static void AssertThrows<T>(Action action, string name) where T : Exception
     {
         try { action(); }
+        catch (T) { return; }
+        throw new InvalidOperationException("测试失败: " + name);
+    }
+
+    private static async Task AssertThrowsAsync<T>(Func<Task> action, string name) where T : Exception
+    {
+        try { await action(); }
         catch (T) { return; }
         throw new InvalidOperationException("测试失败: " + name);
     }

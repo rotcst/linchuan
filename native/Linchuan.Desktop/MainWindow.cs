@@ -530,7 +530,7 @@ public sealed class MainWindow : AppWindow
     public async Task RunAsync(Func<Task> action) { try { await action(); _error.Visibility = Visibility.Collapsed; } catch (OperationCanceledException) when (Lifetime.IsCancellationRequested) { } catch (Exception ex) { ShowError(ex); } }
     private void ShowError(Exception ex) { _error.Text = L.T(ex.Message); _error.Visibility = Visibility.Visible; }
     public void RequestExit() { _exit = true; ExitRequested?.Invoke(); }
-    public async Task ShutdownAsync() { _exit = true; _lifetime.Cancel(); _copyFeedback?.Dispose(); if (Client is not null) await Client.DisposeAsync(); if (_previousHandoffClient is not null) await _previousHandoffClient.DisposeAsync(); await _uploads.WaitAsync(); try { foreach (var path in _temporaryAttachments.ToArray()) DeleteTemporaryAttachment(path); } finally { _uploads.Release(); } await _handoff.DisposeAsync(); Close(); }
+    public async Task ShutdownAsync(bool closeWindow = true) { _exit = true; _lifetime.Cancel(); _copyFeedback?.Dispose(); if (Client is not null) await Client.DisposeAsync(); if (_previousHandoffClient is not null) await _previousHandoffClient.DisposeAsync(); await _uploads.WaitAsync(); try { foreach (var path in _temporaryAttachments.ToArray()) DeleteTemporaryAttachment(path); } finally { _uploads.Release(); } await _handoff.DisposeAsync(); if (closeWindow) Close(); }
 }
 
 public sealed class MessageCard : Border
