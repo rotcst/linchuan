@@ -14,6 +14,7 @@ public sealed class DesktopOptions
     public bool LocalOnly { get; set; }
     public string? ServerUri { get; set; }
     public string? VerifyOutput { get; set; }
+    public bool VerifyInteractive { get; set; }
     public bool VerifyNativeShutdownHang { get; set; }
     public string DeviceId { get; set; } = "";
     public static DesktopOptions Parse(string[] args)
@@ -34,12 +35,14 @@ public sealed class DesktopOptions
                     options.ServerUri = server.GetLeftPart(UriPartial.Authority); break;
                 case "--local": options.LocalOnly = true; break;
                 case "--verify": options.VerifyOutput = Path.GetFullPath(Value()); break;
+                case "--verify-interactive": options.VerifyInteractive = true; break;
                 case "--verify-native-shutdown-hang": options.VerifyNativeShutdownHang = true; break;
                 default: throw new ArgumentException("Unknown option: " + args[i]);
             }
         }
-        if (options.VerifyNativeShutdownHang && options.VerifyOutput is null) throw new ArgumentException("--verify-native-shutdown-hang requires --verify.");
         if (options.Port is < 1024 or > 65535) throw new ArgumentException("Port must be between 1024 and 65535.");
+        if (options.VerifyInteractive && options.VerifyOutput is null) throw new ArgumentException("--verify-interactive requires --verify.");
+        if (options.VerifyNativeShutdownHang && options.VerifyOutput is null) throw new ArgumentException("--verify-native-shutdown-hang requires --verify.");
         if (options.ServerUri is not null && new Uri(options.ServerUri).Scheme is not ("http" or "https")) throw new ArgumentException("HTTP or HTTPS required.");
         ManagedPaths.Create(options.ClientDir);
         options.StorageRoot = options.DataDir;

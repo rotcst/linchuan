@@ -1,4 +1,4 @@
-param([string]$Exe = (Join-Path (Split-Path -Parent $PSScriptRoot) 'release\native\Linchuan.exe'), [string]$Evidence = (Join-Path (Split-Path -Parent $PSScriptRoot) 'qa\native'))
+param([string]$Exe = (Join-Path (Split-Path -Parent $PSScriptRoot) 'release\native\Linchuan.exe'), [string]$Evidence = (Join-Path (Split-Path -Parent $PSScriptRoot) 'qa\native'), [switch]$Interactive, [switch]$NativeShutdownHang)
 $ErrorActionPreference = 'Stop'
 
 Add-Type @'
@@ -35,6 +35,7 @@ $progressFile = $report + '.progress'
 $packaged = [NativePackageContext]::IsPackaged()
 $qaPid = $null
 $launch = $null
+$qaProcess = $null
 $shortcutObject = $null
 
 function Quote-Argument([string]$value) { return '"' + $value.Replace('"', '\"') + '"' }
@@ -84,6 +85,8 @@ for ($attempt = 0; ; $attempt++) {
   finally { $tlsListener.Stop(); $portListener.Stop() }
 }
 $qaArguments = @('--app-dir', (Join-Path $runRoot 'app'), '--data-dir', (Join-Path $runRoot 'data'), '--client-dir', (Join-Path $runRoot 'desktop'), '--port', [string]$port, '--local', '--verify', $report)
+if ($Interactive) { $qaArguments += '--verify-interactive' }
+if ($NativeShutdownHang) { $qaArguments += '--verify-native-shutdown-hang' }
 $argumentText = ($qaArguments | ForEach-Object { Quote-Argument $_ }) -join ' '
 
 try {
@@ -101,8 +104,20 @@ try {
   } else {
     $launch = Start-Process -FilePath $Exe -ArgumentList $argumentText -WindowStyle Hidden -PassThru
   }
-  $deadline = [DateTime]::UtcNow.AddSeconds(240)
+  $deadline = [DateTime]::UtcNow.AddSeconds($(if ($Interactive) { 360 } else { 240 }))
+  $releasedBeforeNativeExit = $false
   while ([DateTime]::UtcNow -lt $deadline) {
+    if ($NativeShutdownHang -and !$releasedBeforeNativeExit) {
+      $trace = Join-Path $runRoot 'desktop\startup.log'
+      if ((Test-Path -LiteralPath $trace) -and (Get-Content -LiteralPath $trace -Raw).Contains('verification.native-shutdown-blocked')) {
+        $identity = ([IO.Path]::GetFullPath((Join-Path $runRoot 'desktop'))).ToLowerInvariant() + '|' + $port
+        $name = 'Local\Linchuan.Desktop.' + [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($identity))).Substring(0,24)
+        $instanceMutex = [Threading.Mutex]::OpenExisting($name)
+        try { $releasedBeforeNativeExit = $instanceMutex.WaitOne(0); if ($releasedBeforeNativeExit) { $instanceMutex.ReleaseMutex() } }
+        finally { $instanceMutex.Dispose() }
+        if (!$releasedBeforeNativeExit) { throw '原生窗口销毁阻塞期间仍占用单实例锁。' }
+      }
+    }
     $earlyFailure = $null
     if (Test-Path -LiteralPath $report) {
       try {
@@ -119,7 +134,7 @@ try {
     }
     if (!$qaPid -and (Test-Path -LiteralPath $pidFile)) {
       $candidatePid = [int](Get-Content -Raw -LiteralPath $pidFile)
-      if ($candidatePid -gt 0) { $qaPid = $candidatePid }
+      if ($candidatePid -gt 0) { $qaPid = $candidatePid; $qaProcess = Get-Process -Id $qaPid -ErrorAction SilentlyContinue; if ($qaProcess) { [void]$qaProcess.Handle } }
     }
     if ($qaPid) {
       $running = Get-Process -Id $qaPid -ErrorAction SilentlyContinue
@@ -129,15 +144,23 @@ try {
   }
   if (!$qaPid) { throw '原生客户端未写入 QA PID。' }
   if (Get-Process -Id $qaPid -ErrorAction SilentlyContinue) { throw '原生客户端验证超时。' }
+  if (!$qaProcess -or $qaProcess.ExitCode -ne 0) { throw '原生客户端未正常退出。' }
   if (!(Test-Path -LiteralPath $report)) { throw '原生验证未生成报告。' }
   $result = Get-Content -Raw -LiteralPath $report | ConvertFrom-Json
   if (!$result.passed) { Get-Content -LiteralPath $report; throw '原生客户端回归未通过。' }
+  if ($NativeShutdownHang) {
+    $trace = Get-Content -LiteralPath (Join-Path $runRoot 'desktop\startup.log') -Raw
+    if (!$releasedBeforeNativeExit -or !$trace.Contains('shutdown.native-timeout')) { throw '退出截止时间或提前释放实例锁未通过。' }
+    $result | Add-Member -NotePropertyName nativeShutdownDeadlinePassed -NotePropertyValue $true
+    $result | Add-Member -NotePropertyName ownershipReleasedBeforeNativeExit -NotePropertyValue $releasedBeforeNativeExit
+  }
   $result | Add-Member -NotePropertyName artifactSha256 -NotePropertyValue $candidateHash
   $result | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $report -Encoding UTF8
   Get-Content -LiteralPath $report
   if (Test-Path -LiteralPath $progressFile) { Assert-CleanupPath $progressFile $evidenceRoot; Remove-Item -LiteralPath $progressFile -Force }
 } finally {
   if ($qaPid) { Stop-OwnedQaProcess $qaPid $Exe $report }
+  if ($qaProcess) { $qaProcess.Dispose() }
   if (Test-Path -LiteralPath $pidFile) { Assert-CleanupPath $pidFile $evidenceRoot; Remove-Item -LiteralPath $pidFile -Force }
   if ($shortcutObject) { [Runtime.InteropServices.Marshal]::ReleaseComObject($shortcutObject) | Out-Null }
   if (Test-Path -LiteralPath $shortcut) { Assert-CleanupPath $shortcut $evidenceRoot; Remove-Item -LiteralPath $shortcut -Force }

@@ -117,8 +117,13 @@ public sealed class MainWindow : AppWindow
         var attach = Ui.Button("", () => ChooseFiles(false), "ChooseFiles"); attach.Content = Ui.Icon("attach"); attach.ToolTip = L.T("选择文件"); var photo = Ui.Button("", () => ChooseFiles(true), "ChooseMedia"); photo.Content = Ui.Icon("image"); photo.ToolTip = L.T("选择照片或视频"); foreach (var button in new[] { attach, photo }) { button.Width = button.Height = 32; button.Padding = new Thickness(4); button.BorderThickness = new Thickness(0); button.SetResourceReference(Control.BackgroundProperty, "Surface"); }
         var attachRow = Ui.Row(attach, photo); Grid.SetRow(attachRow, 1); composer.Children.Add(attachRow);
         _composer = Ui.Input("", "Composer", true); _composer.MinHeight = 48; _composer.MaxHeight = 144; _composer.BorderThickness = new Thickness(0); _composer.SetResourceReference(Control.BackgroundProperty, "Surface"); _composer.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
-        _composer.PreviewKeyDown += async (_, e) => { if (e.Key == Key.Enter && (Keyboard.Modifiers & ModifierKeys.Shift) == 0) { e.Handled = true; await RunAsync(SendComposerAsync); } };
-        _composer.CommandBindings.Add(new CommandBinding(ApplicationCommands.Paste, (_, e) => { var data = TryGetClipboardData(); if (data is not null && HandleSpecialPaste(data)) e.Handled = true; }, (_, e) => { var data = TryGetClipboardData(); var special = data is not null && (ClipboardFileDrop.TryGetPaths(data) is not null || data.GetDataPresent(DataFormats.Bitmap, true)); e.CanExecute = special; e.Handled = special; }));
+        _composer.PreviewKeyDown += async (_, e) =>
+        {
+            if (e.Key == Key.ImeProcessed || e.Key != Key.Enter || (e.KeyboardDevice.Modifiers & ModifierKeys.Shift) != 0) return;
+            e.Handled = true;
+            await RunAsync(SendComposerAsync);
+        };
+        _composer.CommandBindings.Add(new CommandBinding(ApplicationCommands.Paste, (_, e) => { var data = TryGetClipboardData(); if (data is not null && HandleSpecialPaste(data)) e.Handled = true; }, (_, e) => { var data = TryGetClipboardData(); var special = data is not null && (ClipboardFileDrop.TryGetPaths(data) is not null || data.GetDataPresent(DataFormats.Bitmap, true)); if (special) { e.CanExecute = true; e.Handled = true; } }));
         var input = new Grid(); input.Children.Add(_composer); var placeholder = Ui.Text("输入消息，或把文件拖到这里", 14, "Muted"); placeholder.IsHitTestVisible = false; placeholder.Margin = new Thickness(10, 0, 10, 0); input.Children.Add(placeholder); _composer.TextChanged += (_, _) => placeholder.Visibility = _composer.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed; Grid.SetColumn(input, 1); composer.Children.Add(input);
         var attachments = new WrapPanel(); var attachmentScroll = new ScrollViewer { Content = attachments, MaxHeight = 112, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }; Grid.SetRow(attachmentScroll, 0); Grid.SetColumnSpan(attachmentScroll, 3); composer.Children.Add(attachmentScroll); _attachments = attachments; RenderPendingAttachments();
         var send = Ui.AsyncButton("发送", () => RunAsync(SendComposerAsync), "Send", true); send.Margin = new Thickness(8, 4, 0, 4); Grid.SetColumn(send, 2); Grid.SetRow(send, 1); composer.Children.Add(send);
@@ -411,6 +416,7 @@ public sealed class MainWindow : AppWindow
             _pendingFiles.Add(path);
         }
         RenderPendingAttachments();
+        RestoreComposerFocus();
     }
     private bool HandleSpecialPaste(IDataObject data)
     {
@@ -441,6 +447,14 @@ public sealed class MainWindow : AppWindow
         _pendingFiles.Remove(path);
         DeleteTemporaryAttachment(path);
         RenderPendingAttachments();
+        RestoreComposerFocus();
+    }
+    private void RestoreComposerFocus()
+    {
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input, new Action(() =>
+        {
+            if (IsVisible && IsActive) { _composer.Focus(); Keyboard.Focus(_composer); }
+        }));
     }
     private void DeleteTemporaryAttachment(string path)
     {
@@ -470,7 +484,7 @@ public sealed class MainWindow : AppWindow
                 RenderPendingAttachments();
             }
         }
-        finally { _sendingComposer = false; RenderPendingAttachments(); }
+        finally { _sendingComposer = false; RenderPendingAttachments(); RestoreComposerFocus(); }
     }
     public async Task<bool> UploadFileAsync(string path, string? destinationOverride = null, LanClient? expectedClient = null)
     {

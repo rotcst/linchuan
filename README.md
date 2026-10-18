@@ -2,7 +2,11 @@
 
 A maintainer can generate a recipient-bound offline package to restore lost public configuration on the current host; this is not a general recovery entry bundled with the EXE. It verifies the local group, owner, generation and port using a read-only database, then protects credentials with that Windows user's DPAPI. Chats and files remain unchanged. Packages expire within 24 hours; run `恢复公网.cmd` locally on the target, then quit from the tray and restart. Maintainers create ciphertext through the [recovery CLI](scripts/public-recovery-cli.ts) using private standard input, then use the [directory builder](scripts/build-public-recovery.ts) to generate a launcher with fixed integrity hashes. Do not publish credential packages to GitHub.
 
-### Windows attachment drafts (1.2.2)
+### 1.2.3: Startup recovery and Enter to send attachments
+
+The activation listener is ready before service initialization. Exit cleans up transfers and stops owned services before releasing instance ownership and closing windows. After resource cleanup, a bounded native shutdown prevents Windows touch teardown from leaving an unstartable process. System touch settings and drivers remain unchanged. desktop/startup.log records only time, process, version, and lifecycle stages, without chat, file contents, or credentials. Adding, dropping, or removing attachments restores composer focus. Enter and Send use the same batch path; Shift+Enter inserts a newline.
+
+## Windows attachment drafts (1.2.2)
 
 Copy files on the desktop or in File Explorer, then press Ctrl+V in the chat input to stage them. Repeated pastes can collect multiple files alongside text. Press Enter or click **Send** to submit the draft; Shift+Enter inserts a new line. Pasted screenshots, selected files and dropped files are also staged and can be removed before sending. Ordinary text paste keeps its existing behavior. This change applies to the native Windows client.
 

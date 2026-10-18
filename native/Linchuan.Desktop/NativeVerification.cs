@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Net;
 using System.Net.Http;
 using System.Security.Cryptography;
@@ -31,6 +32,7 @@ internal static class NativeVerification
         await window.ReadyTask; if (window.Client?.Session is null) await window.JoinForVerificationAsync("Desktop QA");
         var native = window.Client!; await using var phone = new LanClient(new Uri(window.Target)); var host = await native.HostAsync(); await phone.JoinAsync(host.Code, "Phone QA", Guid.NewGuid().ToString("N")); await phone.UpdateDeviceAsync("Phone QA", DeviceType.Phone); await phone.ConnectSocketAsync();
         await WaitAsync(() => native.Devices.Any(device => device.Name == "Phone QA" && device.Online)); checks.Add("WebSocket presence: phone online");
+        if (options.VerifyInteractive) { await VerifyInteractiveComposerAsync(window, phone, options, directory); checks.Add("Real file-picker attachment and physical Enter send"); }
         var composer = Find<TextBox>(window, "Composer")!; composer.Text = "Native UI → phone"; Find<Button>(window, "Send")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         await WaitAsync(() => window.Messages.Any(view => view.Message.Text == "Native UI → phone")); var sent = window.Messages.Single(view => view.Message.Text == "Native UI → phone").Message; var publicHistory = await phone.HistoryAsync(); Assert(publicHistory.Messages.Any(message => message.Id == sent.Id), "native send received by phone"); checks.Add("Real WPF Send button / deduplication");
         var incoming = await phone.SendTextAsync("all", "Phone → native"); await WaitAsync(() => window.Messages.Any(view => view.Message.Id == incoming.Id)); window.UpdateLayout(); await Task.Delay(100);
@@ -107,6 +109,40 @@ internal static class NativeVerification
         await Task.Delay(300); GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect(); await Task.Delay(200);
         await File.WriteAllTextAsync(options.VerifyOutput!, JsonSerializer.Serialize(new { passed = true, checks, elapsedMs = watch.ElapsedMilliseconds, initialWorkingSetBytes, peakWorkingSetBytes, afterQaGcWorkingSetBytes = Process.GetCurrentProcess().WorkingSet64, nativeWpf = true, browserOrWebView = false, packagedProcess = NativeWindowCapture.IsPackagedProcess }, new JsonSerializerOptions { WriteIndented = true }));
     }
+    private static async Task VerifyInteractiveComposerAsync(MainWindow window, LanClient phone, DesktopOptions options, string directory)
+    {
+        var filePath = Path.Combine(directory, "qa-keyboard.zip"); var downloaded = Path.Combine(directory, "qa-keyboard-downloaded.zip"); var readyPath = options.VerifyOutput! + ".interactive-ready.json"; var resultPath = options.VerifyOutput! + ".interactive-result.json";
+        var payload = RandomNumberGenerator.GetBytes(16 * 1024 + 37);
+        try
+        {
+            await using (var output = File.Create(filePath))
+            using (var archive = new ZipArchive(output, ZipArchiveMode.Create))
+            await using (var entry = archive.CreateEntry("keyboard-fixture.bin", CompressionLevel.NoCompression).Open()) await entry.WriteAsync(payload);
+            await File.WriteAllTextAsync(readyPath, JsonSerializer.Serialize(new { filePath, pid = Process.GetCurrentProcess().Id }, new JsonSerializerOptions { WriteIndented = true }));
+            var deadline = DateTime.UtcNow.AddSeconds(120); FileRef? received = null;
+            while (DateTime.UtcNow < deadline && received is null)
+            {
+                received = (await phone.HistoryAsync()).Messages.Select(item => item.File).FirstOrDefault(file => file?.Name == Path.GetFileName(filePath));
+                if (received is null) await Task.Delay(250);
+            }
+            if (received is null) throw new TimeoutException("interactive file was not sent within 120 seconds");
+            await phone.DownloadAsync(received.Id, downloaded);
+            var expected = SHA256.HashData(await File.ReadAllBytesAsync(filePath)); var actual = SHA256.HashData(await File.ReadAllBytesAsync(downloaded));
+            var passed = expected.SequenceEqual(actual);
+            await File.WriteAllTextAsync(resultPath, JsonSerializer.Serialize(new { passed, filePath, receivedId = received.Id }, new JsonSerializerOptions { WriteIndented = true }));
+            Assert(passed, "interactive physical Enter upload SHA256");
+        }
+        catch (Exception ex)
+        {
+            await File.WriteAllTextAsync(resultPath, JsonSerializer.Serialize(new { passed = false, filePath, error = ex.ToString() }, new JsonSerializerOptions { WriteIndented = true }));
+            throw;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(payload);
+            foreach (var path in new[] { filePath, downloaded }) if (File.Exists(path)) File.Delete(path);
+        }
+    }
     private static void Photo(string file, Color color) { var visual = new DrawingVisual(); using (var context = visual.RenderOpen()) { context.DrawRectangle(new SolidColorBrush(color), null, new Rect(0, 0, 640, 360)); } var bitmap = new RenderTargetBitmap(640, 360, 96, 96, PixelFormats.Pbgra32); bitmap.Render(visual); var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap)); using var stream = File.Create(file); encoder.Save(stream); }
     private static async Task WaitForCornersAsync(AppWindow window)
     {
@@ -114,7 +150,7 @@ internal static class NativeVerification
         await WaitAsync(() => NativeWindowCapture.HasExpectedCorners(window));
         await WaitForRenderedFrameAsync(window);
     }
-    private static async Task WaitForRenderedFrameAsync(Window window)
+    private static async Task WaitForRenderedFrameAsync(FrameworkElement window)
     {
         var rendered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously); var frames = 0;
         void Rendering(object? sender, EventArgs args) { if (++frames >= 2) rendered.TrySetResult(); }
@@ -282,7 +318,7 @@ internal static class NativeVerification
                 var exit = menu.Items.OfType<MenuItem>().Last(); var focusAccepted = exit.Focus(); await Task.Delay(80);
                 Assert(exit.IsKeyboardFocused && exit.ActualHeight == Theme.Number("tray-menu-option-height", 32), $"tray keyboard navigation and compact row size; focusAccepted={focusAccepted}, focused={exit.IsKeyboardFocused}, height={exit.ActualHeight}, expected={Theme.Number("tray-menu-option-height", 32)}, menuOpen={menu.IsOpen}");
                 Assert(((SolidColorBrush)exit.Background).Color == ((SolidColorBrush)Ui.Brush("TrayActive")).Color && ((SolidColorBrush)exit.Foreground).Color == ((SolidColorBrush)Ui.Brush("TrayActiveText")).Color, "tray green highlight and readable foreground");
-                var screenshot = Path.Combine(directory, "native-tray-" + theme + ".png"); NativeWindowCapture.Save(menu, screenshot);
+                await WaitForRenderedFrameAsync(menu); var screenshot = Path.Combine(directory, "native-tray-" + theme + ".png"); NativeWindowCapture.Save(menu, screenshot);
                 Assert(((SolidColorBrush)menu.Background).Color == ((SolidColorBrush)Ui.Brush("TraySurface")).Color, "tray popup surface uses current theme");
                 using (var bitmap = new System.Drawing.Bitmap(screenshot)) { var expected = ((SolidColorBrush)Ui.Brush("TraySurface")).Color; var scale = VisualTreeHelper.GetDpi(menu).DpiScaleY; var actual = bitmap.GetPixel(bitmap.Width / 2, (int)(4 * scale)); Assert(actual.R == expected.R && actual.G == expected.G && actual.B == expected.B, "actual tray popup background pixels match theme"); }
                 menu.RaiseEvent(new System.Windows.Input.KeyEventArgs(System.Windows.Input.Keyboard.PrimaryDevice, PresentationSource.FromVisual(menu), 0, System.Windows.Input.Key.Escape) { RoutedEvent = System.Windows.Input.Keyboard.PreviewKeyDownEvent }); Assert(!menu.IsOpen, "Escape dismisses tray menu"); await WaitForTrayClosedAsync(menu);
@@ -376,9 +412,9 @@ internal static class NativeVerification
         {
             var firstBytes = RandomNumberGenerator.GetBytes(32 * 1024 + 7); var secondBytes = RandomNumberGenerator.GetBytes(48 * 1024 + 11); await File.WriteAllBytesAsync(first, firstBytes); await File.WriteAllBytesAsync(second, secondBytes);
             var composer = Find<TextBox>(window, "Composer")!; composer.Focus();
-            Clipboard.SetDataObject(new DataObject(DataFormats.FileDrop, new[] { first }), true); Assert(ApplicationCommands.Paste.CanExecute(null, composer), "FileDrop paste command is executable"); ApplicationCommands.Paste.Execute(null, composer); await WaitAsync(() => Find<Button>(window, "RemoveAttachment-0") is not null);
-            var before = window.Messages.Count; Clipboard.SetDataObject(new DataObject(DataFormats.FileDrop, new[] { second }), true); ApplicationCommands.Paste.Execute(null, composer); await WaitAsync(() => Find<Button>(window, "RemoveAttachment-1") is not null); Assert(window.Messages.Count == before, "repeated FileDrop paste does not auto-send");
-            var originalFirst = await File.ReadAllBytesAsync(first); var originalSecond = await File.ReadAllBytesAsync(second); Find<Button>(window, "RemoveAttachment-0")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); Assert(File.Exists(first) && (await File.ReadAllBytesAsync(first)).SequenceEqual(originalFirst), "removing attachment keeps source file");
+            Clipboard.SetDataObject(new DataObject(DataFormats.FileDrop, new[] { first }), true); Assert(ApplicationCommands.Paste.CanExecute(null, composer), "FileDrop paste command is executable"); ApplicationCommands.Paste.Execute(null, composer); await WaitAsync(() => Find<Button>(window, "RemoveAttachment-0") is not null); await window.Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.Input); Assert(composer.IsKeyboardFocusWithin, "staging an attachment restores composer focus");
+            var before = window.Messages.Count; Clipboard.SetDataObject(new DataObject(DataFormats.FileDrop, new[] { second }), true); ApplicationCommands.Paste.Execute(null, composer); await WaitAsync(() => Find<Button>(window, "RemoveAttachment-1") is not null); await window.Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.Input); Assert(composer.IsKeyboardFocusWithin, "accumulating attachments keeps composer focus"); Assert(window.Messages.Count == before, "repeated FileDrop paste does not auto-send");
+            var originalFirst = await File.ReadAllBytesAsync(first); var originalSecond = await File.ReadAllBytesAsync(second); Find<Button>(window, "RemoveAttachment-0")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); await window.Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.Input); Assert(composer.IsKeyboardFocusWithin, "removing an attachment restores composer focus"); Assert(File.Exists(first) && (await File.ReadAllBytesAsync(first)).SequenceEqual(originalFirst), "removing attachment keeps source file");
             Find<Button>(window, "RemoveAttachment-0")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); await WaitAsync(() => Find<Button>(window, "RemoveAttachment-0") is null); Clipboard.SetDataObject(new DataObject(DataFormats.FileDrop, new[] { first }), true); ApplicationCommands.Paste.Execute(null, composer); await WaitAsync(() => Find<Button>(window, "RemoveAttachment-0") is not null); Clipboard.SetDataObject(new DataObject(DataFormats.FileDrop, new[] { second }), true); ApplicationCommands.Paste.Execute(null, composer); await WaitAsync(() => Find<Button>(window, "RemoveAttachment-1") is not null);
             composer.Text = "Draft survives attachment rebuild"; window.ChangeAppearance("en", "dark"); window.UpdateLayout(); await Task.Delay(120); composer = Find<TextBox>(window, "Composer")!; Assert(Find<Button>(window, "RemoveAttachment-0") is not null && Find<Button>(window, "RemoveAttachment-1") is not null, "attachments survive language/theme rebuild"); Assert(composer.Text == "Draft survives attachment rebuild", "composer draft survives attachment rebuild"); window.Width = 860; await WaitForRenderedFrameAsync(window); composer = Find<TextBox>(window, "Composer")!; var narrowComposerTop = composer.TranslatePoint(new Point(), window).Y; var narrowRemove = Find<Button>(window, "RemoveAttachment-0")!; Assert(narrowRemove.TranslatePoint(new Point(0, narrowRemove.ActualHeight), window).Y <= narrowComposerTop, "narrow attachment strip does not overlap input");
             var narrowSend = Find<Button>(window, "Send")!; var narrowEntry = Find<Button>(window, "Entry")!; var narrowRoot = (FrameworkElement)window.Content;
@@ -392,11 +428,11 @@ internal static class NativeVerification
             Assert(!switchDraftHost.IsEnabled && !draftLogout.IsEnabled, "pending draft disables host switch and logout");
             draftLogout.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); Assert(window.Client == draftClient && draftClient!.Session is not null, "logout guard preserves pending draft session");
             switchDraftHost.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); Assert(window.Client == draftClient && window.Target == draftTarget && !Application.Current.Windows.OfType<AppWindow>().Any(dialog => dialog != window && dialog.Title == L.T("连接你的设备")), "join guard cannot move pending draft to another service");
-            File.Delete(second); composer.Text = "First succeeds, second remains"; var enter = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(composer), 0, Key.Enter) { RoutedEvent = Keyboard.PreviewKeyDownEvent }; composer.RaiseEvent(enter); await WaitAsync(() => window.Messages.Any(view => view.Message.Text == "First succeeds, second remains")); await WaitAsync(() => window.Messages.Any(view => view.Message.File?.Name == Path.GetFileName(first))); await WaitAsync(() => Find<Button>(window, "RemoveAttachment-0") is { IsEnabled: true });
+            File.Delete(second); composer.Text = "First succeeds, second remains"; var ime = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(composer), 0, Key.ImeProcessed) { RoutedEvent = Keyboard.PreviewKeyDownEvent }; composer.RaiseEvent(ime); await Task.Delay(100); Assert(!window.Messages.Any(view => view.Message.Text == "First succeeds, second remains"), "ImeProcessed does not send composer"); composer.Focus(); var enter = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(composer), 0, Key.Enter) { RoutedEvent = Keyboard.PreviewKeyDownEvent }; composer.RaiseEvent(enter); await WaitAsync(() => window.Messages.Any(view => view.Message.Text == "First succeeds, second remains")); await WaitAsync(() => window.Messages.Any(view => view.Message.File?.Name == Path.GetFileName(first))); await WaitAsync(() => Find<Button>(window, "RemoveAttachment-0") is { IsEnabled: true });
             await File.WriteAllBytesAsync(second, originalSecond); Find<Button>(window, "Send")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); await WaitAsync(() => window.Messages.Count(view => view.Message.File?.Name == Path.GetFileName(second)) >= 1 && Find<Button>(window, "RemoveAttachment-0") is null); Assert(window.Messages.Count(view => view.Message.File?.Name == Path.GetFileName(first)) == 1, "successful first upload is not repeated on retry"); Assert(Find<Button>(window, "RemoveAttachment-0") is null, "successful retry clears remaining attachment");
             var sentFiles = new[] { first, second }.Select(path => window.Messages.Last(view => view.Message.File?.Name == Path.GetFileName(path)).Message.File!).ToArray(); for (var index = 0; index < sentFiles.Length; index++) { await phone.DownloadAsync(sentFiles[index].Id, downloads[index]); var expected = index == 0 ? originalFirst : originalSecond; Assert(SHA256.HashData(await File.ReadAllBytesAsync(downloads[index])).SequenceEqual(SHA256.HashData(expected)), "pasted attachment download SHA256"); }
             var messageCount = window.Messages.Count; Find<Button>(window, "Send")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); await Task.Delay(250); Assert(window.Messages.Count == messageCount, "repeated Send does not duplicate batch");
-            Clipboard.SetDataObject(new DataObject(DataFormats.UnicodeText, "ordinary pasted text"), true); ApplicationCommands.Paste.Execute(null, composer); Assert(composer.Text.Contains("ordinary pasted text", StringComparison.Ordinal), "ordinary text paste uses default TextBox behavior");
+            composer.Focus(); Keyboard.Focus(composer); await window.Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ContextIdle); Clipboard.SetDataObject(new DataObject(DataFormats.UnicodeText, "ordinary pasted text"), true); Assert(ApplicationCommands.Paste.CanExecute(null, composer), "ordinary text paste remains executable"); ApplicationCommands.Paste.Execute(null, composer); await window.Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.Input); Assert(composer.Text.Contains("ordinary pasted text", StringComparison.Ordinal), "ordinary text paste uses default TextBox behavior");
             var cache = Path.Combine(options.ClientDir, "cache"); var beforeCache = Directory.Exists(cache) ? Directory.GetFiles(cache, "clipboard-*.png").ToHashSet(StringComparer.OrdinalIgnoreCase) : new HashSet<string>(StringComparer.OrdinalIgnoreCase); var visual = new DrawingVisual(); using (var context = visual.RenderOpen()) context.DrawRectangle(Brushes.SteelBlue, null, new Rect(0, 0, 24, 24)); var bitmap = new RenderTargetBitmap(24, 24, 96, 96, PixelFormats.Pbgra32); bitmap.Render(visual); var imageData = new DataObject(); imageData.SetData(DataFormats.Bitmap, bitmap); Clipboard.SetDataObject(imageData, true); ApplicationCommands.Paste.Execute(null, composer); await WaitAsync(() => (Directory.Exists(cache) ? Directory.GetFiles(cache, "clipboard-*.png").Except(beforeCache, StringComparer.OrdinalIgnoreCase).Any() : false)); var remove = Find<Button>(window, "RemoveAttachment-0")!; remove.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); await WaitAsync(() => !Directory.Exists(cache) || !Directory.GetFiles(cache, "clipboard-*.png").Except(beforeCache, StringComparer.OrdinalIgnoreCase).Any());
         }
         finally
