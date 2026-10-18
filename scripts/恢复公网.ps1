@@ -38,7 +38,7 @@ $committed = $false; $rollbackComplete = $false; $tokenChanged = $false; $config
 try {
   $root = Join-Path $env:LOCALAPPDATA 'Linchuan'
   $preferencesPath = Join-Path $root 'desktop\ui.json'; Assert-SafePath $preferencesPath
-  $preferences = Get-Content -Raw -LiteralPath $preferencesPath | ConvertFrom-Json
+  $preferences = Get-Content -Raw -Encoding UTF8 -LiteralPath $preferencesPath | ConvertFrom-Json
   if ($preferences.Hosting -ne $true -or !$preferences.DeviceId) { throw '请在当前服务主机运行；普通客户端不能恢复通道。' }
   $dataDir = if ($preferences.HostDataDir) { [IO.Path]::GetFullPath($preferences.HostDataDir) } else { Join-Path $root 'data' }
   Assert-SafePath $dataDir
