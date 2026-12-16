@@ -98,6 +98,35 @@ const safeName = (name: string) =>
 const sessionOf = (request: Request) =>
   (request as Request & { session: Session }).session;
 
+export function parseByteRange(
+  header: string,
+  totalSize: number,
+): { start: number; end: number } | 'unsatisfiable' | 'ignore' {
+  if (!/^bytes=/i.test(header)) return 'ignore';
+  const spec = header.slice(6).trim();
+  if (!spec || spec.includes(',')) return 'ignore';
+  const match = /^(\d*)-(\d*)$/.exec(spec);
+  if (!match) return 'ignore';
+  const [, startText, endText] = match;
+  if (!startText && !endText) return 'ignore';
+  if (totalSize <= 0) return 'unsatisfiable';
+  if (!startText) {
+    const suffix = Number(endText);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return 'unsatisfiable';
+    const length = Math.min(suffix, totalSize);
+    return { start: totalSize - length, end: totalSize - 1 };
+  }
+  const start = Number(startText);
+  if (!Number.isFinite(start) || start < 0) return 'ignore';
+  if (!Number.isSafeInteger(start))
+    return start >= totalSize ? 'unsatisfiable' : 'ignore';
+  if (start >= totalSize) return 'unsatisfiable';
+  if (!endText) return { start, end: totalSize - 1 };
+  const rawEnd = Number(endText);
+  if (!Number.isFinite(rawEnd) || rawEnd < start) return 'ignore';
+  return { start, end: Math.min(rawEnd, totalSize - 1) };
+}
+
 export function createLanServer(options: LanServerOptions) {
   const port = options.port ?? 3939;
   const host = options.host ?? '0.0.0.0';
@@ -2188,8 +2217,21 @@ export function createLanServer(options: LanServerOptions) {
       await removeFile(id, file);
       throw new HttpError(404, '文件已过期。');
     }
+    let stat: fs.Stats;
+    try {
+      stat = await fsp.stat(file.path);
+    } catch {
+      throw new HttpError(404, '文件不存在、已过期或没有访问权限。');
+    }
+    const totalSize = stat.size;
+    const etag = `"file-${file.ref.id}-${totalSize}"`;
+    const lastModifiedMs = Math.floor(stat.mtimeMs / 1000) * 1000;
+    const lastModified = new Date(lastModifiedMs).toUTCString();
     response.setHeader('Content-Type', 'application/octet-stream');
-    response.setHeader('Content-Length', file.ref.size);
+    response.setHeader('Accept-Ranges', 'bytes');
+    response.setHeader('ETag', etag);
+    response.setHeader('Last-Modified', lastModified);
+    response.setHeader('Cache-Control', 'private, no-transform');
     response.setHeader(
       'Content-Disposition',
       `attachment; filename="download"; filename*=UTF-8''${encodeURIComponent(file.ref.name).replace(/'/g, '%27')}`,
@@ -2198,8 +2240,61 @@ export function createLanServer(options: LanServerOptions) {
       'Content-Security-Policy',
       "default-src 'none'; sandbox",
     );
+    const rangeHeader =
+      typeof request.headers.range === 'string'
+        ? request.headers.range.trim()
+        : '';
+    const ifRangeHeader =
+      typeof request.headers['if-range'] === 'string'
+        ? request.headers['if-range'].trim()
+        : '';
+    let rangeAllowed = true;
+    if (ifRangeHeader) {
+      if (ifRangeHeader.startsWith('"')) rangeAllowed = ifRangeHeader === etag;
+      else {
+        const parsedDate = Date.parse(ifRangeHeader);
+        rangeAllowed =
+          Number.isFinite(parsedDate) && parsedDate === lastModifiedMs;
+      }
+    }
+    let byteRange: { start: number; end: number } | null = null;
+    if (rangeHeader && rangeAllowed) {
+      const parsed = parseByteRange(rangeHeader, totalSize);
+      if (parsed === 'unsatisfiable') {
+        response.status(416);
+        response.setHeader('Content-Range', `bytes */${totalSize}`);
+        response.setHeader('Content-Length', 0);
+        response.end();
+        return;
+      }
+      if (parsed !== 'ignore') {
+        byteRange = parsed;
+        response.status(206);
+        response.setHeader(
+          'Content-Range',
+          `bytes ${byteRange.start}-${byteRange.end}/${totalSize}`,
+        );
+        response.setHeader(
+          'Content-Length',
+          byteRange.end - byteRange.start + 1,
+        );
+      }
+    }
+    if (!byteRange) response.setHeader('Content-Length', totalSize);
+    if (request.method === 'HEAD' || totalSize === 0) {
+      response.end();
+      return;
+    }
     try {
-      await pipeline(fs.createReadStream(file.path), response);
+      await pipeline(
+        fs.createReadStream(
+          file.path,
+          byteRange
+            ? { start: byteRange.start, end: byteRange.end }
+            : undefined,
+        ),
+        response,
+      );
     } catch {
       if (!response.headersSent && !response.destroyed)
         response.status(404).end();

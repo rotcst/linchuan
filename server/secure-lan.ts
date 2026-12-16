@@ -294,6 +294,8 @@ export function createSecureLan(options: Options) {
                     ],
                     ['Accept-Ranges', result.headers.get('accept-ranges')],
                     ['Content-Range', result.headers.get('content-range')],
+                    ['ETag', result.headers.get('etag')],
+                    ['Last-Modified', result.headers.get('last-modified')],
                   ].filter((entry): entry is [string, string] =>
                     Boolean(entry[1]),
                   ),

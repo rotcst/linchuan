@@ -240,3 +240,211 @@ test('总存储预算耗尽与空文件 complete', async (t) => {
   );
   assert.equal((await create(x.base, a.token, b.device.id, 4)).status, 413);
 });
+
+test('文件下载支持 Range 断点续传、If-Range、HEAD 与 416 处理', async (t) => {
+  const x = await fixture(4 * 1024 * 1024);
+  t.after(x.close);
+  const a = await x.join('sender');
+  const b = await x.join('recipient');
+  const third = await x.join('third');
+  const data = crypto.randomBytes(1024 * 1024 + 321);
+  const start = (await (
+    await create(x.base, a.token, b.device.id, data.length, 'range-file')
+  ).json()) as { id: string; chunkBytes: number };
+  const putRes = await fetch(`${x.base}/api/transfers/${start.id}?offset=0`, {
+    method: 'PUT',
+    headers: {
+      authorization: `Bearer ${a.token}`,
+      'content-length': String(data.length),
+    },
+    body: data,
+  });
+  assert.equal(putRes.status, 200);
+  const msg = (await (
+    await fetch(`${x.base}/api/transfers/${start.id}/complete`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${a.token}` },
+    })
+  ).json()) as Message;
+  const fileUrl = `${x.base}/api/files/${msg.file!.id}`;
+  const authHeader = { authorization: `Bearer ${b.token}` };
+
+  // Full GET headers
+  const full = await fetch(fileUrl, { headers: authHeader });
+  assert.equal(full.status, 200);
+  assert.equal(full.headers.get('accept-ranges'), 'bytes');
+  assert.equal(full.headers.get('cache-control'), 'private, no-transform');
+  const etag = full.headers.get('etag');
+  const lastModified = full.headers.get('last-modified');
+  assert.ok(etag && etag.startsWith('"') && !etag.startsWith('W/'));
+  assert.ok(lastModified);
+  assert.equal(Buffer.from(await full.arrayBuffer()).equals(data), true);
+
+  // HEAD full & HEAD with Range
+  const headFull = await fetch(fileUrl, {
+    method: 'HEAD',
+    headers: authHeader,
+  });
+  assert.equal(headFull.status, 200);
+  assert.equal(headFull.headers.get('content-length'), String(data.length));
+  assert.equal((await headFull.arrayBuffer()).byteLength, 0);
+
+  const headPartial = await fetch(fileUrl, {
+    method: 'HEAD',
+    headers: { ...authHeader, range: 'bytes=100-199' },
+  });
+  assert.equal(headPartial.status, 206);
+  assert.equal(
+    headPartial.headers.get('content-range'),
+    `bytes 100-199/${data.length}`,
+  );
+  assert.equal(headPartial.headers.get('content-length'), '100');
+  assert.equal((await headPartial.arrayBuffer()).byteLength, 0);
+
+  // Multi-segment Range download + clamped end
+  const s1End = 300000;
+  const s2End = 700000;
+  const p1 = await fetch(fileUrl, {
+    headers: { ...authHeader, range: `bytes=0-${s1End}` },
+  });
+  assert.equal(p1.status, 206);
+  assert.equal(
+    p1.headers.get('content-range'),
+    `bytes 0-${s1End}/${data.length}`,
+  );
+  const p2 = await fetch(fileUrl, {
+    headers: { ...authHeader, range: `bytes=${s1End + 1}-${s2End}` },
+  });
+  assert.equal(p2.status, 206);
+  const p3 = await fetch(fileUrl, {
+    headers: { ...authHeader, range: `bytes=${s2End + 1}-99999999` },
+  });
+  assert.equal(p3.status, 206);
+  assert.equal(
+    p3.headers.get('content-range'),
+    `bytes ${s2End + 1}-${data.length - 1}/${data.length}`,
+  );
+  const reassembled = Buffer.concat([
+    Buffer.from(await p1.arrayBuffer()),
+    Buffer.from(await p2.arrayBuffer()),
+    Buffer.from(await p3.arrayBuffer()),
+  ]);
+  assert.equal(
+    crypto.createHash('sha256').update(reassembled).digest('hex'),
+    crypto.createHash('sha256').update(data).digest('hex'),
+  );
+
+  // Suffix range
+  const suffix = await fetch(fileUrl, {
+    headers: { ...authHeader, range: 'bytes=-512' },
+  });
+  assert.equal(suffix.status, 206);
+  assert.equal(
+    suffix.headers.get('content-range'),
+    `bytes ${data.length - 512}-${data.length - 1}/${data.length}`,
+  );
+  assert.equal(
+    Buffer.from(await suffix.arrayBuffer()).equals(
+      data.subarray(data.length - 512),
+    ),
+    true,
+  );
+
+  // If-Range matching and mismatching
+  const ifEtagMatch = await fetch(fileUrl, {
+    headers: { ...authHeader, range: 'bytes=10-29', 'if-range': etag },
+  });
+  assert.equal(ifEtagMatch.status, 206);
+  assert.equal((await ifEtagMatch.arrayBuffer()).byteLength, 20);
+
+  const ifDateMatch = await fetch(fileUrl, {
+    headers: { ...authHeader, range: 'bytes=10-29', 'if-range': lastModified },
+  });
+  assert.equal(ifDateMatch.status, 206);
+  assert.equal((await ifDateMatch.arrayBuffer()).byteLength, 20);
+
+  const ifEtagMiss = await fetch(fileUrl, {
+    headers: {
+      ...authHeader,
+      range: 'bytes=10-29',
+      'if-range': '"wrong-etag"',
+    },
+  });
+  assert.equal(ifEtagMiss.status, 200);
+  assert.equal((await ifEtagMiss.arrayBuffer()).byteLength, data.length);
+
+  const ifWeakEtag = await fetch(fileUrl, {
+    headers: { ...authHeader, range: 'bytes=10-29', 'if-range': `W/${etag}` },
+  });
+  assert.equal(ifWeakEtag.status, 200);
+  assert.equal((await ifWeakEtag.arrayBuffer()).byteLength, data.length);
+
+  // Unsatisfiable -> 416
+  for (const badRange of [`bytes=${data.length}-`, 'bytes=-0']) {
+    const r416 = await fetch(fileUrl, {
+      headers: { ...authHeader, range: badRange },
+    });
+    assert.equal(r416.status, 416);
+    assert.equal(r416.headers.get('content-range'), `bytes */${data.length}`);
+  }
+
+  // Malformed / multi-range -> 200 full body
+  for (const ignoredRange of [
+    'bytes=0-10, 20-30',
+    'bytes=20-10',
+    'items=0-5',
+  ]) {
+    const r200 = await fetch(fileUrl, {
+      headers: { ...authHeader, range: ignoredRange },
+    });
+    assert.equal(r200.status, 200);
+    assert.equal((await r200.arrayBuffer()).byteLength, data.length);
+  }
+
+  // Empty 0-byte file with Range -> 416
+  const emptyStart = (await (
+    await create(x.base, a.token, b.device.id, 0, 'empty-range')
+  ).json()) as { id: string };
+  const emptyMsg = (await (
+    await fetch(`${x.base}/api/transfers/${emptyStart.id}/complete`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${a.token}` },
+    })
+  ).json()) as Message;
+  const emptyUrl = `${x.base}/api/files/${emptyMsg.file!.id}`;
+  const emptyFull = await fetch(emptyUrl, { headers: authHeader });
+  assert.equal(emptyFull.status, 200);
+  assert.equal((await emptyFull.arrayBuffer()).byteLength, 0);
+  const empty416 = await fetch(emptyUrl, {
+    headers: { ...authHeader, range: 'bytes=0-0' },
+  });
+  assert.equal(empty416.status, 416);
+  assert.equal(empty416.headers.get('content-range'), 'bytes */0');
+
+  // Auth & ACL on HEAD and Range
+  assert.equal((await fetch(fileUrl, { method: 'HEAD' })).status, 401);
+  assert.equal(
+    (await fetch(fileUrl, { headers: { range: 'bytes=0-10' } })).status,
+    401,
+  );
+  assert.equal(
+    (
+      await fetch(fileUrl, {
+        method: 'HEAD',
+        headers: { authorization: `Bearer ${third.token}` },
+      })
+    ).status,
+    404,
+  );
+  assert.equal(
+    (
+      await fetch(fileUrl, {
+        headers: {
+          authorization: `Bearer ${third.token}`,
+          range: 'bytes=0-10',
+        },
+      })
+    ).status,
+    404,
+  );
+});

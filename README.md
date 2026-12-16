@@ -2,6 +2,10 @@
 
 A maintainer can generate a recipient-bound offline package to restore lost public configuration on the current host; this is not a general recovery entry bundled with the EXE. It verifies the local group, owner, generation and port using a read-only database, then protects credentials with that Windows user's DPAPI. Chats and files remain unchanged. Packages expire within 24 hours; run `恢复公网.cmd` locally on the target, then quit from the tray and restart. Maintainers create ciphertext through the [recovery CLI](scripts/public-recovery-cli.ts) using private standard input, then use the [directory builder](scripts/build-public-recovery.ts) to generate a launcher with fixed integrity hashes. Do not publish credential packages to GitHub.
 
+### 1.2.4: Resumable file downloads
+
+The `/api/files/:id` download endpoint now supports HTTP `Range`, `HEAD`, `Accept-Ranges: bytes`, strong `ETag`, `Last-Modified`, and `If-Range` validation (including header forwarding over WebRTC direct LAN channels), returning `416` for unsatisfiable ranges. When a download drops mid-stream, the Windows client automatically resumes from the received byte offset using `Range` and `If-Range`, and resets cleanly if the server responds with `200 OK`.
+
 ### 1.2.3: Startup recovery and Enter to send attachments
 
 The activation listener is ready before service initialization. Exit cleans up transfers and stops owned services before releasing instance ownership and closing windows. After resource cleanup, a bounded native shutdown prevents Windows touch teardown from leaving an unstartable process. System touch settings and drivers remain unchanged. desktop/startup.log records only time, process, version, and lifecycle stages, without chat, file contents, or credentials. Adding, dropping, or removing attachments restores composer focus. Enter and Send use the same batch path; Shift+Enter inserts a newline.

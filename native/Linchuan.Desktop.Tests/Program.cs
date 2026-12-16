@@ -43,6 +43,7 @@ internal static class Program
             ClipboardFileDropTests();
             await ActivationPipeTestsAsync();
             await RealServiceReconnectAsync(root);
+            await ResumableDownloadAsync(root);
             Console.WriteLine("native core security tests passed");
             return 0;
         }
@@ -599,6 +600,111 @@ internal static class Program
                 try { if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); } } catch { }
                 process.Dispose();
             }
+        }
+    }
+
+    private static async Task ResumableDownloadAsync(string root)
+    {
+        var payload = RandomNumberGenerator.GetBytes(256 * 1024);
+        var expectedHash = SHA256.HashData(payload);
+        const int cut = 64 * 1024;
+
+        static async Task<string> ReadRequestHeadersAsync(NetworkStream stream)
+        {
+            var memory = new MemoryStream();
+            var single = new byte[1];
+            var tail = 0;
+            while (memory.Length < 16 * 1024)
+            {
+                var read = await stream.ReadAsync(single);
+                if (read == 0) break;
+                memory.WriteByte(single[0]);
+                tail = (tail << 8) | single[0];
+                if (tail == 0x0D0A0D0A) break;
+            }
+            return Encoding.ASCII.GetString(memory.ToArray());
+        }
+
+        // 1. Mid-stream drop followed by 206 Partial Content resume with Range & If-Range
+        using (var listener = new TcpListener(IPAddress.Loopback, 0))
+        {
+            listener.Start();
+            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            var serverTask = Task.Run(async () =>
+            {
+                using (var first = await listener.AcceptTcpClientAsync())
+                await using (var stream = first.GetStream())
+                {
+                    var req1 = await ReadRequestHeadersAsync(stream);
+                    Assert(!req1.Contains("Range:", StringComparison.OrdinalIgnoreCase), "initial download omits Range");
+                    var head1 = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {payload.Length}\r\nAccept-Ranges: bytes\r\nETag: \"file-r-262144\"\r\nConnection: close\r\n\r\n");
+                    await stream.WriteAsync(head1);
+                    await stream.WriteAsync(payload.AsMemory(0, cut));
+                    await stream.FlushAsync();
+                    first.Client.Shutdown(SocketShutdown.Send);
+                }
+
+                using (var second = await listener.AcceptTcpClientAsync())
+                await using (var stream = second.GetStream())
+                {
+                    var req2 = await ReadRequestHeadersAsync(stream);
+                    Assert(req2.Contains($"Range: bytes={cut}-", StringComparison.OrdinalIgnoreCase), "retry sends Range header");
+                    Assert(req2.Contains("If-Range: \"file-r-262144\"", StringComparison.OrdinalIgnoreCase), "retry sends If-Range ETag");
+                    var remaining = payload.Length - cut;
+                    var head2 = Encoding.ASCII.GetBytes($"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {cut}-{payload.Length - 1}/{payload.Length}\r\nContent-Length: {remaining}\r\nAccept-Ranges: bytes\r\nETag: \"file-r-262144\"\r\nConnection: close\r\n\r\n");
+                    await stream.WriteAsync(head2);
+                    await stream.WriteAsync(payload.AsMemory(cut));
+                    await stream.FlushAsync();
+                    second.Client.Shutdown(SocketShutdown.Send);
+                }
+            });
+
+            await using var client = new LanClient(new Uri($"http://127.0.0.1:{port}/"));
+            var outFile = Path.Combine(root, "resumed-206.bin");
+            await client.DownloadAsync("r1", outFile);
+            await serverTask.WaitAsync(TimeSpan.FromSeconds(10));
+            var actual = await File.ReadAllBytesAsync(outFile);
+            Assert(actual.Length == payload.Length && SHA256.HashData(actual).SequenceEqual(expectedHash), "resumed 206 file SHA256 matches");
+        }
+
+        // 2. Fallback when server responds 200 OK on retry (temp file resets cleanly without duplicating bytes)
+        using (var listener = new TcpListener(IPAddress.Loopback, 0))
+        {
+            listener.Start();
+            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            var serverTask = Task.Run(async () =>
+            {
+                using (var first = await listener.AcceptTcpClientAsync())
+                await using (var stream = first.GetStream())
+                {
+                    await ReadRequestHeadersAsync(stream);
+                    var head1 = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {payload.Length}\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n");
+                    await stream.WriteAsync(head1);
+                    await stream.WriteAsync(payload.AsMemory(0, cut));
+                    await stream.FlushAsync();
+                    first.Client.Shutdown(SocketShutdown.Send);
+                }
+
+                using (var second = await listener.AcceptTcpClientAsync())
+                await using (var stream = second.GetStream())
+                {
+                    var req2 = await ReadRequestHeadersAsync(stream);
+                    Assert(req2.Contains($"Range: bytes={cut}-", StringComparison.OrdinalIgnoreCase), "fallback retry sends Range header");
+                    Assert(req2.Contains("If-Range: \"v1\"", StringComparison.OrdinalIgnoreCase), "fallback retry sends If-Range");
+                    var head2 = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {payload.Length}\r\nAccept-Ranges: bytes\r\nETag: \"v2\"\r\nConnection: close\r\n\r\n");
+                    await stream.WriteAsync(head2);
+                    await stream.WriteAsync(payload);
+                    await stream.FlushAsync();
+                    second.Client.Shutdown(SocketShutdown.Send);
+                }
+            });
+
+            await using var client = new LanClient(new Uri($"http://127.0.0.1:{port}/"));
+            var outFile = Path.Combine(root, "resumed-200-fallback.bin");
+            await client.DownloadAsync("r2", outFile);
+            await serverTask.WaitAsync(TimeSpan.FromSeconds(10));
+            var actual = await File.ReadAllBytesAsync(outFile);
+            Assert(actual.Length == payload.Length && SHA256.HashData(actual).SequenceEqual(expectedHash), "fallback 200 file resets cleanly and SHA256 matches");
         }
     }
 

@@ -255,15 +255,101 @@ public sealed partial class LanClient : IAsyncDisposable
 
     public async Task DownloadAsync(string fileId, string target, CancellationToken ct = default)
     {
-        using var response = await SendResponseAsync(HttpMethod.Get, $"api/files/{Uri.EscapeDataString(fileId)}", null, true, ct, responseHeadersOnly: true);
         var parent = Path.GetDirectoryName(Path.GetFullPath(target));
         if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
         var temp = target + ".part-" + Guid.NewGuid().ToString("N");
-        await using var source = await response.Content.ReadAsStreamAsync(ct);
+        const int maxConsecutiveFailures = 8;
+        const int maxTotalAttempts = 64;
+        var downloaded = 0L;
+        long? totalSize = null;
+        string? etag = null;
+        var supportsRanges = false;
+        var consecutiveFailures = 0;
+        var attempts = 0;
+        var buffer = new byte[128 * 1024];
         try
         {
             await using (var destination = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
-                await source.CopyToAsync(destination, 128 * 1024, ct);
+            {
+                while (true)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    attempts++;
+                    var bytesThisAttempt = 0L;
+                    try
+                    {
+                        var resumeOffset = downloaded;
+                        var resumeTag = etag;
+                        using var response = await SendResponseAsync(
+                            HttpMethod.Get,
+                            $"api/files/{Uri.EscapeDataString(fileId)}",
+                            null,
+                            true,
+                            ct,
+                            responseHeadersOnly: true,
+                            configure: request =>
+                            {
+                                if (resumeOffset <= 0) return;
+                                request.Headers.Range = new RangeHeaderValue(resumeOffset, null);
+                                if (!string.IsNullOrEmpty(resumeTag)) request.Headers.TryAddWithoutValidation("If-Range", resumeTag);
+                            });
+                        if (response.StatusCode == HttpStatusCode.PartialContent)
+                        {
+                            var range = response.Content.Headers.ContentRange;
+                            if (downloaded <= 0 || range is not { HasRange: true, From: var from } || !string.Equals(range.Unit, "bytes", StringComparison.OrdinalIgnoreCase) || from != downloaded)
+                                throw new InvalidDataException("服务器返回的分段位置不一致。");
+                            if (range.Length is long length)
+                            {
+                                if (totalSize is long known && known != length) throw new InvalidDataException("下载期间文件大小发生变化。");
+                                totalSize = length;
+                            }
+                            supportsRanges = true;
+                            if (response.Headers.ETag is { IsWeak: false } partialTag) etag ??= partialTag.ToString();
+                        }
+                        else
+                        {
+                            if (downloaded > 0)
+                            {
+                                destination.SetLength(0);
+                                destination.Position = 0;
+                                downloaded = 0;
+                            }
+                            totalSize = response.Content.Headers.ContentLength;
+                            supportsRanges = response.Headers.AcceptRanges.Any(value => string.Equals(value, "bytes", StringComparison.OrdinalIgnoreCase));
+                            etag = response.Headers.ETag is { IsWeak: false } fullTag ? fullTag.ToString() : null;
+                        }
+                        await using var source = await response.Content.ReadAsStreamAsync(ct);
+                        while (true)
+                        {
+                            var read = await source.ReadAsync(buffer, ct);
+                            if (read == 0) break;
+                            if (totalSize is long known && downloaded + read > known) throw new InvalidDataException("下载期间文件大小发生变化。");
+                            await destination.WriteAsync(buffer.AsMemory(0, read), ct);
+                            downloaded += read;
+                            bytesThisAttempt += read;
+                            consecutiveFailures = 0;
+                        }
+                        if (totalSize is null || downloaded == totalSize.Value)
+                        {
+                            await destination.FlushAsync(ct);
+                            break;
+                        }
+                        throw new IOException("下载连接提前断开。");
+                    }
+                    catch (Exception ex) when (!ct.IsCancellationRequested && (ex is IOException or OperationCanceledException || (ex is HttpRequestException hre && hre.StatusCode is null or HttpStatusCode.RequestTimeout or HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout)))
+                    {
+                        if (bytesThisAttempt > 0) consecutiveFailures = 0;
+                        if (++consecutiveFailures > maxConsecutiveFailures || attempts >= maxTotalAttempts) throw;
+                        if (!supportsRanges && downloaded > 0)
+                        {
+                            destination.SetLength(0);
+                            destination.Position = 0;
+                            downloaded = 0;
+                        }
+                        await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(10000, 250 * (1 << Math.Min(consecutiveFailures - 1, 6)))), ct);
+                    }
+                }
+            }
             File.Move(temp, target, true);
         }
         finally { try { if (File.Exists(temp)) File.Delete(temp); } catch { } }
@@ -409,12 +495,13 @@ public sealed partial class LanClient : IAsyncDisposable
         return await ReadJsonAsync<T>(response, ct);
     }
 
-    private async Task<HttpResponseMessage> SendResponseAsync(HttpMethod method, string path, HttpContent? content, bool auth, CancellationToken ct, bool hostOnly = false, bool responseHeadersOnly = false)
+    private async Task<HttpResponseMessage> SendResponseAsync(HttpMethod method, string path, HttpContent? content, bool auth, CancellationToken ct, bool hostOnly = false, bool responseHeadersOnly = false, Action<HttpRequestMessage>? configure = null)
     {
         if (_routes.Group is not null && !hostOnly && _socket?.State != WebSocketState.Open) await _routes.SelectAsync(ct);
         using var request = new HttpRequestMessage(method, new Uri(hostOnly ? _baseUri : ActiveUri, path)) { Content = content };
         if (auth && !string.IsNullOrEmpty(_session?.Token)) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _session.Token);
         if (hostOnly) request.Headers.TryAddWithoutValidation("X-Linchuan-Host", "1");
+        configure?.Invoke(request);
         HttpResponseMessage response;
         try { response = await _http.SendAsync(request, responseHeadersOnly ? HttpCompletionOption.ResponseHeadersRead : HttpCompletionOption.ResponseContentRead, ct); }
         catch (HttpRequestException) when (!hostOnly && _routes.Group is not null && method == HttpMethod.Get)
@@ -422,6 +509,7 @@ public sealed partial class LanClient : IAsyncDisposable
             await _routes.SelectAsync(ct);
             using var retry = new HttpRequestMessage(method, new Uri(ActiveUri, path));
             if (auth && !string.IsNullOrEmpty(_session?.Token)) retry.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _session.Token);
+            configure?.Invoke(retry);
             response = await _http.SendAsync(retry, responseHeadersOnly ? HttpCompletionOption.ResponseHeadersRead : HttpCompletionOption.ResponseContentRead, ct);
         }
         if (!response.IsSuccessStatusCode)
